@@ -1,5 +1,5 @@
 // File: Area7ChallengeMod.cs
-// Area 7 Challenge Mod - Version 3.0.93
+// Area 7 Challenge Mod - Version 3.0.94
 // Author: Frilioth
 
 using System;
@@ -1419,7 +1419,7 @@ public static class Area7CompletionCode
 
 public class Area7ChallengeMod : IModApi
 {
-    public const string ModVersion = "3.0.93";
+    public const string ModVersion = "3.0.94";
     private static string modPath = "";
     private static string saveFilePath = "";
 
@@ -3306,6 +3306,148 @@ public class ChallengeRedeemPatch
         EntityPlayerLocal player = world.GetPrimaryPlayer();
         if (player != null)
             SavePlayerData(player, KEY_HUGH_ENTITY_ID, hughEntity.entityId.ToString());
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// LOOT ROOM VENT ANTI-CHEESE (v3.0.94)
+//
+// Fril, 29 Nov: "the loot room can be cheesed so badly that almost nothing spawns in there."
+// Five vents feed the loot room, each one a 1x1x2 or 2x1x1 closet with a single spawn point.
+// Drop one block into each and every wave dies before it starts. This clears whatever is
+// standing in those spawn points just before the game tests them, so the wave comes through.
+// Same mechanism and the same fiction as the Ostrich's vents: a zombie coming through would
+// break whatever was in its way.
+//
+// WHY THIS HOOKS FindSpawnIndex AND NOT Spawn OR AddEnemyToWorld. FindSpawnIndex walks the
+// volume's spawn points and asks World.CanSleeperSpawnAtPos about each one. A point with a
+// block in it fails. These vents have ONE point, so the single failure means no index comes
+// back and Spawn is never reached at all. Patching Spawn would be patching code that never
+// runs. The clearing has to happen BEFORE vanilla's position test, which is what a prefix
+// here does. It returns true, so vanilla's own logic is untouched.
+//
+// SCOPED TO FIVE VOLUMES, AND THAT IS DELIBERATE. FindSpawnIndex runs for EVERY sleeper
+// volume in the world. Letting this loose would silently delete a player's own walls
+// wherever they happened to sit in a spawn point, and Fril's rule is that the rest of the
+// POI can be cheesed. Only these five are touched.
+// ---------------------------------------------------------------------------------------
+public static class Area7LootRoomVents
+{
+    public static bool Enabled = true;
+    public static int BlocksBroken = 0;
+    public static string LastBreak = "";
+    private static bool loggedFirstVolume = false;
+
+    // The five loot room vents, identified by the X and Z of their BoxMin.
+    //
+    // Fril walked the room on 29 Nov and read these off in game. They match POI volumes
+    // 42, 43, 44, 47 and 48 exactly, every one a gap of 0.
+    //
+    // X AND Z ONLY, NO Y, DELIBERATELY. The POI is placed with y_is_groundlevel="true", so
+    // the height offset is not something this code should be guessing at. Checked across the
+    // POI: all five are unique on X and Z alone, so Y adds nothing but a way to be wrong.
+    //
+    // Hardcoded world coordinates are safe here because all five Area 7 maps place the POI
+    // at exactly -52, 44, -50 with rotation 0. Verified in every Worlds/*/prefabs.xml.
+    // If the POI is ever moved or rotated, these five numbers move with it.
+    private static readonly int[,] VentXZ = new int[,]
+    {
+        { -46,  -4 },   // volume 42
+        { -18,   6 },   // volume 43
+        { -49,  -8 },   // volume 44
+        { -38,  28 },   // volume 47
+        { -32,  28 },   // volume 48
+    };
+
+    public static bool IsLootRoomVent(SleeperVolume v)
+    {
+        if (v == null) return false;
+        int x = v.BoxMin.x;
+        int z = v.BoxMin.z;
+        for (int i = 0; i < VentXZ.GetLength(0); i++)
+        {
+            if (VentXZ[i, 0] == x && VentXZ[i, 1] == z) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Clears anything standing in this volume's spawn points.
+    /// ONLY THE SPAWN BLOCK ITSELF. Not the grate under it, not the shaft, not the ceiling.
+    /// </summary>
+    public static int ClearSpawnPoints(SleeperVolume v, World world)
+    {
+        if (!Enabled || v == null || world == null) return 0;
+        if (v.spawnPointList == null || v.spawnPointList.Count == 0) return 0;
+
+        List<BlockChangeInfo> changes = null;
+        string named = "";
+
+        // SleeperVolume.SpawnPoint, NOT the global SpawnPoint. The assembly has two types with
+        // that name and the unqualified one is the wrong one.
+        foreach (SleeperVolume.SpawnPoint sp in v.spawnPointList)
+        {
+            Vector3i p = sp.pos;
+            BlockValue bv = world.GetBlock(p.x, p.y, p.z);
+            if (bv.isair) continue;
+
+            if (changes == null) changes = new List<BlockChangeInfo>();
+            changes.Add(new BlockChangeInfo(new BlockValueRef(p), BlockValue.Air));
+
+            string name = "?";
+            try { if (bv.Block != null) name = bv.Block.GetBlockName(); } catch { }
+            named += (named.Length > 0 ? ", " : "") + name + " at " + p;
+        }
+
+        if (changes == null) return 0;
+
+        world.SetBlocksRPC(changes);
+        BlocksBroken += changes.Count;
+        LastBreak = named;
+        UnityEngine.Debug.Log("[Area 7] Loot room vent at " + v.BoxMin + ": broke "
+            + changes.Count + " block(s) out of its spawn point so the wave could come "
+            + "through: " + named);
+        return changes.Count;
+    }
+
+    // Logged once per session, the first time ANY volume tries to spawn. It is here so the
+    // coordinates above can be checked against what the game actually reports, rather than
+    // trusting a conversion out of the POI file. If the five never fire, this line says what
+    // BoxMin really looks like.
+    public static void LogFirstVolumeOnce(SleeperVolume v)
+    {
+        if (loggedFirstVolume || v == null) return;
+        loggedFirstVolume = true;
+        UnityEngine.Debug.Log("[Area 7] Vent anti-cheese armed. First sleeper volume seen this "
+            + "session has BoxMin " + v.BoxMin + " BoxMax " + v.BoxMax
+            + " (loot room vents expected at X/Z -46/-4, -18/6, -49/-8, -38/28, -32/28).");
+    }
+}
+
+[HarmonyPatch(typeof(SleeperVolume), "FindSpawnIndex")]
+public class Area7LootRoomVentSpawnPatch
+{
+    // The parameter is named _world to match the original's parameter name, which is how
+    // Harmony binds it.
+    static bool Prefix(SleeperVolume __instance, World _world)
+    {
+        try
+        {
+            if (!Area7LootRoomVents.Enabled) return true;
+            if (__instance == null || _world == null) return true;
+
+            Area7LootRoomVents.LogFirstVolumeOnce(__instance);
+
+            // Cheap test first: this runs for every volume in the world that tries to spawn.
+            if (!Area7LootRoomVents.IsLootRoomVent(__instance)) return true;
+
+            Area7LootRoomVents.ClearSpawnPoints(__instance, _world);
+        }
+        catch (Exception ex)
+        {
+            UnityEngine.Debug.LogWarning("[Area 7] Loot room vent clearing failed: " + ex.Message);
+        }
+        return true;   // vanilla always runs
     }
 }
 
